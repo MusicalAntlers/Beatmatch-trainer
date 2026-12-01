@@ -16,15 +16,22 @@ export class Deck {
     private panner: StereoPannerNode;
     private source: AudioBufferSourceNode | null = null;
     private startTime = 0;
-
     private pitchRate = 1; // set by the pitch fader
     private nudgeDirection = 0; // -1 = slowing, 0 = none, 1 = speeding up
+    private loopStart = 0;
+    private loopEnd = 0;    // 0 = loop the whole buffer
 
-    constructor(ctx: AudioContext, buffer: AudioBuffer, bpm: number, output: AudioNode) {
+    constructor(
+        ctx: AudioContext, 
+        buffer: AudioBuffer, 
+        bpm: number, 
+        output: AudioNode,
+        gridOffsetSec = 0,
+    ) {
         this.ctx = ctx;
         this.buffer = buffer;
         this.bpm = bpm;
-        this.clock = new PlayheadClock(bpm);
+        this.clock = new PlayheadClock(bpm, gridOffsetSec);
 
         this.gain = ctx.createGain();
         this.gain.gain.value = 0.5; // two decks at full volume would add up and clip
@@ -32,13 +39,19 @@ export class Deck {
         this.gain.connect(this.panner).connect(output);
     }
 
-    /** The tempo you actually hear: oringinal BPM times the pitch fader's rate. */
+    /** The tempo you actually hear: original BPM times the pitch fader's rate. */
     get effectiveBpm(): number {
         return this.bpm * this.pitchRate;
     }
 
     private get playbackRate(): number {
         return this.pitchRate * (1 + this.nudgeDirection * NUDGE_AMOUNT);
+    }
+
+    /** Loop only part of the buffer (in seconds). Takes effect on the next play(). */
+    setLoopRegion(start: number, end: number): void {
+        this.loopStart = start;
+        this.loopEnd = end;
     }
 
     play(when: number, offsetSec = 0): void {
@@ -48,6 +61,10 @@ export class Deck {
         const source = this.ctx.createBufferSource();
         source.buffer = this.buffer;
         source.loop = true;
+        if (this.loopEnd > this.loopStart) {
+            source.loopStart = this.loopStart;
+            source.loopEnd = this.loopEnd;
+        }
         source.playbackRate.value = this.playbackRate;
         source.connect(this.gain);
         source.start(when, offset);

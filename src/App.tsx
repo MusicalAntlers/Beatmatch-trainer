@@ -10,6 +10,9 @@ import { generateExercise, type Exercise } from "./engine/exercises";
 import { scoreRound, type RoundResult } from "./engine/scoring";
 import { HistoryStore } from "./engine/HistoryStore";
 import { Progress } from "./ui/Progress";
+import { TrackSetup } from "./ui/TrackSetup";
+import { loopRegion, type LoadedTrack } from "./engine/track";
+
 
 const PITCH_STEP = 0.02;
 const PITCH_RANGE = 8;
@@ -93,6 +96,15 @@ export default function App() {
   // Load saved results once, when the app first opens.
   const [allResults, setAllResults] = useState<RoundResult[]>(() => historyStore.load());
   const [hideMeter, setHideMeter] = useState(false);
+  const [track, setTrack] = useState<LoadedTrack | null>(null);
+  const [useMyTrack, setUseMyTrack] = useState(false);
+
+  // One shared way to get a running AudioContext (also used by TrackSetup).
+  const getContext = useCallback(async () => {
+    const ctx = (ctxRef.current ??= new AudioContext());
+    await ctx.resume();
+    return ctx;
+  }, []);
 
   // Keep the ref and the state in step: the ref is for event handlers and the
   // animation loop, the state iis for redrawing the screen.
@@ -111,21 +123,31 @@ export default function App() {
   }, []);
 
   const startRound = async () => {
-    const ctx = (ctxRef.current ??= new AudioContext());
-    await ctx.resume();
+    const ctx = await getContext();
 
-    // Throw away last round's decks.
     decksRef.current?.a.dispose();
     decksRef.current?.b.dispose();
 
-    const ex = generateExercise(level);
-    const [bufA, bufB] = await Promise.all([
-      renderLoop({ bpm: ex.bpmA, sampleRate: ctx.sampleRate }),
-      renderLoop({ bpm: ex.bpmB, sampleRate: ctx.sampleRate }),
-    ]);
+    const myTrack = useMyTrack ? track : null;
+    const ex = generateExercise(level, myTrack?.bpm);
 
+    const bufA = await renderLoop({ bpm: ex.bpmA, sampleRate: ctx.sampleRate });
     const a = new Deck(ctx, bufA, ex.bpmA, ctx.destination);
-    const b = new Deck(ctx, bufB, ex.bpmB, ctx.destination);
+
+    let b: Deck;
+    let offsetSec: number;
+    if (myTrack) {
+      // Deck B is your song: beat 0 is the marked downbeat, and it loops whole bars from there.
+      b = new Deck(ctx, myTrack.buffer, myTrack.bpm, ctx.destination, myTrack.downbeatSec);
+      const [loopStart, loopEnd] = loopRegion(myTrack);
+      b.setLoopRegion(loopStart, loopEnd);
+      offsetSec = myTrack.downbeatSec + (ex.phaseOffsetBeats * 60) / myTrack.bpm;
+    } else {
+      const bufB = await renderLoop({ bpm: ex.bpmB, sampleRate: ctx.sampleRate });
+      b = new Deck(ctx, bufB, ex.bpmB, ctx.destination);
+      offsetSec = (ex.phaseOffsetBeats * 60) / ex.bpmB;
+    }
+
     a.setPan(splitRef.current ? -1 : 0);
     b.setPan(splitRef.current ? 1 : 0);
     decksRef.current = { a, b };
@@ -133,7 +155,7 @@ export default function App() {
 
     const when = ctx.currentTime + 0.1;
     a.play(when);
-    b.play(when, (ex.phaseOffsetBeats * 60) / ex.bpmB);
+    b.play(when, offsetSec);
 
     exerciseRef.current = ex;
     timingRef.current = {
@@ -287,165 +309,176 @@ export default function App() {
   const inRound = roundPhase === "playing" || roundPhase === "drift";
 
   // Whether this level lets you see live readings right now.
-  const showLive = 
-  !hideMeter &&
-  exercise !== null &&
+  const showLive =
+    !hideMeter &&
+    exercise !== null &&
     ((roundPhase === "playing" && exercise.meter === "live") ||
-    (roundPhase === "drift" && exercise.meter !== "hidden"));
+      (roundPhase === "drift" && exercise.meter !== "hidden"));
 
-    const average =
-      history.length > 0 ? Math.round(history.reduce((sum, r) => sum + r.score, 0) / history.length) : null;
+  const average =
+    history.length > 0 ? Math.round(history.reduce((sum, r) => sum + r.score, 0) / history.length) : null;
 
-    return (
-      <div style={{ padding: 24, fontFamily: "system-ui, sans-serif", maxWidth: 520 }}>
-        <h1>Beatmatch Trainer</h1>
+  return (
+    <div style={{ padding: 24, fontFamily: "system-ui, sans-serif", maxWidth: 520 }}>
+      <h1>Beatmatch Trainer</h1>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center"}}>
-          <select value={level} onChange={(e) => setLevel(Number(e.target.value))} disabled={inRound}>
-            {[1, 2, 3, 4].map((n) => (
-              <option key={n} value={n}>
-                {LEVEL_LABELS[n]}
-              </option>
-            ))}
-          </select>
-          <button onClick={toggleSplitCue}>Split cue: {splitCue ? "on" : "off"}</button>
-          <label>
-            <input
-              type="checkbox"
-              checked={hideMeter}
-              onChange={(e) => setHideMeter(e.target.checked)}
-              />{" "}
-              Ears only (hide meter)
-          </label>
-        </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
-          {roundPhase === "idle" && <button onClick={startRound}>Start round</button>}
-          {roundPhase === "results" && <button onClick={startRound}>Next round</button>}
-          {playing && (
-            <>
-            <button onClick={lock} style={{ fontWeight: 600}}>
-              Lock
-              </button>
-              <button onClick={giveUp}>Give up</button>
-              </>
-          )}
-        </div>
-
-        {roundPhase === "drift" && (
-          <div style={{ margin: 16 }}>
-            <div>Hands off: listening for drift over {DRIFT_BARS} bars...</div>
-            <div style={{ height: 8, background: "#ddd", borderRadius: 4, marginTop: 6 }}>
-              <div
-                style={{
-                  width: `${driftProgress * 100}%`,
-                  height: "100%",
-                  background: "#2563eb",
-                  borderRadius: 4,
-                }}
-              />
-            </div>
-          </div>
-        )}
-
-        <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B pitch</h2>
-        <input
-          type="range"
-          min={-PITCH_RANGE}
-          max={PITCH_RANGE}
-          step={PITCH_STEP}
-          value={pitchPct}
-          onChange={(e) => changePitch(Number(e.target.value))}
-          disabled={!playing}
-          style={{ width: "100%" }}
-        />
-        <div>
-          {pitchPct >= 0 ? "+" : ""}
-          {pitchPct.toFixed(2)}%
-        </div>
-
-        <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B nudge (hold)</h2>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button {...nudgeProps(-1)} disabled={!playing}>
-            ◀︎ Slow down ( , )
-          </button>
-          <button {...nudgeProps(1)} disabled={!playing}>
-            Speed up ( . ) ▶︎
-          </button>
-        </div>
-
-        {inRound && (
-          <div style={{ marginTop: 24, fontFamily: "ui-monospace, monospace", lineHeight: 1.7 }}>
-            {showLive && stats ? (
-              <>
-                <div>Deck A: {stats.bpmA.toFixed(2)} BPM</div>
-                <div>Deck B: {stats.bpmB.toFixed(2)} BPM</div>
-                <div>
-                    Phase: {stats.phaseMs.toFixed(0)} ms ({phaseLabel(stats.phaseMs)})
-                  </div>
-                  <PhaseMeter phaseMs={stats.phaseMs} bpm={stats.bpmA} />
-                  </>
-            ) : (
-              <div style={{ fontFamily: "system-ui, sans-serif" }}>
-                Ears only. Press Lock when it sounds locked.
-              </div>
-            )}
-          </div>
-        )}
-
-        {roundPhase === "results" && result && (
-          <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
-            <div style={{ fontSize: 28, fontWeight: 700 }}>{result.score} / 100</div>
-            <div style={{ marginBottom: 8 }}>{result.locked ? "Locked!" : "Not quite locked"}</div>
-            <div>Time to lock: {result.timeToLockSec.toFixed(1)} s</div>
-            <div>
-              Phase at Lock: {Math.abs(result.phaseErrorMs).toFixed(0)} ms ({phaseLabel(result.phaseErrorMs)})
-            </div>
-            <div>Tempo error at Lock: {result.tempoErrorPct.toFixed(3)}%</div>
-            <div>
-              Drift over {DRIFT_BARS} bars: {Math.abs(result.driftMs).toFixed(0)} ms
-              {Math.abs(result.driftMs) >= 10 &&
-                (result.driftMs > 0 ? " (B pulled ahead: slightly too fast)" : " (B fell behind: slightly too slow)")}
-            </div>
-          </div>
-        )}
-
-        {history.length > 0 && (
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <select value={level} onChange={(e) => setLevel(Number(e.target.value))} disabled={inRound}>
+          {[1, 2, 3, 4].map((n) => (
+            <option key={n} value={n}>
+              {LEVEL_LABELS[n]}
+            </option>
+          ))}
+        </select>
+        <button onClick={toggleSplitCue}>Split cue: {splitCue ? "on" : "off"}</button>
+        <label>
+          <input
+            type="checkbox"
+            checked={hideMeter}
+            onChange={(e) => setHideMeter(e.target.checked)}
+          />{" "}
+          Ears only (hide meter)
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={useMyTrack && track !== null}
+            onChange={(e) => setUseMyTrack(e.target.checked)}
+            disabled={track === null || inRound}
+          />{" "}
+          Deck B: {track ? track.name : "load a track below"}
+        </label>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
+        {roundPhase === "idle" && <button onClick={startRound}>Start round</button>}
+        {roundPhase === "results" && <button onClick={startRound}>Next round</button>}
+        {playing && (
           <>
-            <h2 style={{ fontSize: 16, marginTop: 24 }}>
-              This session ({history.length} rounds, average {average})
-            </h2>
-            <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 14 }}>
-              <thead>
-                <tr style={{ textAlign: "left" }}>
-                  <th>Level</th>
-                  <th>Score</th>
-                  <th>Time</th>
-                  <th>Phase</th>
-                  <th>Drift</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.map((r) => (
-                  <tr key={r.playedAt}>
-                    <td>{r.level}</td>
-                    <td>{r.score}</td>
-                    <td>{r.timeToLockSec.toFixed(1)} s</td>
-                    <td>{Math.abs(r.phaseErrorMs).toFixed(0)} ms</td>
-                    <td>{Math.abs(r.driftMs).toFixed(0)} ms</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <button onClick={lock} style={{ fontWeight: 600 }}>
+              Lock
+            </button>
+            <button onClick={giveUp}>Give up</button>
           </>
         )}
-
-        <Progress
-          results={allResults}
-          onClear={() => {
-            historyStore.clear();
-            setAllResults([]);
-          }}
-        />
       </div>
-    );
-  }
+
+      {roundPhase === "drift" && (
+        <div style={{ margin: 16 }}>
+          <div>Hands off: listening for drift over {DRIFT_BARS} bars...</div>
+          <div style={{ height: 8, background: "#ddd", borderRadius: 4, marginTop: 6 }}>
+            <div
+              style={{
+                width: `${driftProgress * 100}%`,
+                height: "100%",
+                background: "#2563eb",
+                borderRadius: 4,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B pitch</h2>
+      <input
+        type="range"
+        min={-PITCH_RANGE}
+        max={PITCH_RANGE}
+        step={PITCH_STEP}
+        value={pitchPct}
+        onChange={(e) => changePitch(Number(e.target.value))}
+        disabled={!playing}
+        style={{ width: "100%" }}
+      />
+      <div>
+        {pitchPct >= 0 ? "+" : ""}
+        {pitchPct.toFixed(2)}%
+      </div>
+
+      <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B nudge (hold)</h2>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button {...nudgeProps(-1)} disabled={!playing}>
+          ◀︎ Slow down ( , )
+        </button>
+        <button {...nudgeProps(1)} disabled={!playing}>
+          Speed up ( . ) ▶︎
+        </button>
+      </div>
+
+      {inRound && (
+        <div style={{ marginTop: 24, fontFamily: "ui-monospace, monospace", lineHeight: 1.7 }}>
+          {showLive && stats ? (
+            <>
+              <div>Deck A: {stats.bpmA.toFixed(2)} BPM</div>
+              <div>Deck B: {stats.bpmB.toFixed(2)} BPM</div>
+              <div>
+                Phase: {stats.phaseMs.toFixed(0)} ms ({phaseLabel(stats.phaseMs)})
+              </div>
+              <PhaseMeter phaseMs={stats.phaseMs} bpm={stats.bpmA} />
+            </>
+          ) : (
+            <div style={{ fontFamily: "system-ui, sans-serif" }}>
+              Ears only. Press Lock when it sounds locked.
+            </div>
+          )}
+        </div>
+      )}
+
+      {roundPhase === "results" && result && (
+        <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
+          <div style={{ fontSize: 28, fontWeight: 700 }}>{result.score} / 100</div>
+          <div style={{ marginBottom: 8 }}>{result.locked ? "Locked!" : "Not quite locked"}</div>
+          <div>Time to lock: {result.timeToLockSec.toFixed(1)} s</div>
+          <div>
+            Phase at Lock: {Math.abs(result.phaseErrorMs).toFixed(0)} ms ({phaseLabel(result.phaseErrorMs)})
+          </div>
+          <div>Tempo error at Lock: {result.tempoErrorPct.toFixed(3)}%</div>
+          <div>
+            Drift over {DRIFT_BARS} bars: {Math.abs(result.driftMs).toFixed(0)} ms
+            {Math.abs(result.driftMs) >= 10 &&
+              (result.driftMs > 0 ? " (B pulled ahead: slightly too fast)" : " (B fell behind: slightly too slow)")}
+          </div>
+        </div>
+      )}
+
+      {history.length > 0 && (
+        <>
+          <h2 style={{ fontSize: 16, marginTop: 24 }}>
+            This session ({history.length} rounds, average {average})
+          </h2>
+          <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 14 }}>
+            <thead>
+              <tr style={{ textAlign: "left" }}>
+                <th>Level</th>
+                <th>Score</th>
+                <th>Time</th>
+                <th>Phase</th>
+                <th>Drift</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((r) => (
+                <tr key={r.playedAt}>
+                  <td>{r.level}</td>
+                  <td>{r.score}</td>
+                  <td>{r.timeToLockSec.toFixed(1)} s</td>
+                  <td>{Math.abs(r.phaseErrorMs).toFixed(0)} ms</td>
+                  <td>{Math.abs(r.driftMs).toFixed(0)} ms</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      <TrackSetup getContext={getContext} disabled={inRound} onReady={setTrack} />
+
+      <Progress
+        results={allResults}
+        onClear={() => {
+          historyStore.clear();
+          setAllResults([]);
+        }}
+      />
+    </div>
+  );
+}

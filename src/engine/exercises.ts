@@ -31,19 +31,21 @@ const LEVELS: Record<number, LevelConfig> = {
 const randomBetween = (min: number, max: number) => min + Math.random() * (max - min);
 const randomSign = () => (Math.random() < 0.5 ? -1 : 1);
 
-export function generateExercise(level: number): Exercise {
+export function generateExercise(level: number, fixedBpmB?: number): Exercise {
     const config = LEVELS[level];
-
-    // Deck A: a typical house/pop tempo
-    const bpmA = Math.round(randomBetween(118, 128));
-
-    // Pick how far the fader must move, then work backward to Deck B's BPM.
-    // B could be faster or slower than A, so the gap gets a random sign.
     const gapPct = randomSign() * randomBetween(config.minGapPct, config.maxGapPct);
-    const bpmB = Math.round((bpmA / (1 + gapPct / 100)) * 100) / 100;
 
-    // Start B somewhat off the beat in either direction, then convert to 0..1
-    // B could be faster or slower than A, so the gap gets a random sign.
+    let bpmA: number;
+    let bpmB: number;
+    if (fixedBpmB !== undefined) {
+        // Deck B is your track at its real tempo; Deck A is set so the fader must move gapPct.
+        bpmB = fixedBpmB;
+        bpmA = Math.round(fixedBpmB * (1 + gapPct / 100) * 100) / 100;
+    } else {
+        bpmA = Math.round(randomBetween(118, 128));
+        bpmB = Math.round((bpmA / (1 + gapPct / 100)) * 100) / 100;
+    }
+
     const signedOffset = randomSign() * randomBetween(0.05, config.maxPhaseBeats);
     const phaseOffsetBeats = ((signedOffset % 1) + 1) % 1;
 

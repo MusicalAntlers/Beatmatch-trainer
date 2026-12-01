@@ -14,16 +14,18 @@ export interface RateAnchor {
 
 export class PlayheadClock {
     readonly bpm: number; // the source audio's original BPM
+    private gridOffsetSec: number;
     private anchor: RateAnchor = {
-        contextTime: 0, 
-        sourcePosition: 0, 
+        contextTime: 0,
+        sourcePosition: 0,
         rate: 1,
         fromRate: 1,
         rampSec: 0
     };
 
-    constructor(bpm: number) {
+    constructor(bpm: number, gridOffsetSec = 0) {
         this.bpm = bpm;
+        this.gridOffsetSec = gridOffsetSec;
     }
 
     /** Called when the deck starts playing.  */
@@ -59,6 +61,6 @@ export class PlayheadClock {
 
     /** Position in beats at time t */
     beatsAt(t: number): number {
-        return (this.positionAt(t) * this.bpm) / 60;
+        return (this.positionAt(t) - this.gridOffsetSec * this.bpm) / 60;
     }
 }
