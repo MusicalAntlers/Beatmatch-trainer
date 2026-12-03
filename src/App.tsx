@@ -15,7 +15,7 @@ import { Progress } from "./ui/Progress";
 import { TrackSetup } from "./ui/TrackSetup";
 import { MidiPanel } from "./ui/MidiPanel";
 import { ControllerView, type RoundPhase, type Stats } from "./ui/ControllerView";
-
+import { Instructions } from "./ui/Instructions";
 
 const PITCH_STEP = 0.02;
 const PITCH_RANGE = 8;
@@ -76,6 +76,14 @@ export default function App() {
   const [allResults, setAllResults] = useState<RoundResult[]>(() => historyStore.load());
   const [track, setTrack] = useState<LoadedTrack | null>(null);
   const [useMyTrack, setUseMyTrack] = useState(false);
+  // First-time visitors see the guide; returning visitors go straight to training.
+  const [page, setPage] = useState<"train" | "guide">(() => {
+    try {
+      return localStorage.getItem("beatmatch-trainer.seenGuide") ? "train" : "guide";
+    } catch {
+      return "train";
+    }
+  });
 
   // Keep the ref and the state in step: the ref is for event handlers and the
   // animation loop, the state iis for redrawing the screen.
@@ -330,106 +338,150 @@ export default function App() {
   const average =
     history.length > 0 ? Math.round(history.reduce((sum, r) => sum + r.score, 0) / history.length) : null;
 
+  const goTo = (next: "train" | "guide") => {
+    if (next === "guide" && inRound) giveUp();  // don't keep audio playing behind the guide
+    if (next === "train") {
+      try {
+        localStorage.setItem("beatmatch-trainer.seenGuide", "1");
+      } catch {
+        // Storage blocked: the guide just shows again next visit.
+      }
+    }
+    setPage(next);
+  };
+
   return (
-    <div style={{ padding: 24, fontFamily: "system-ui, sans-serif", maxWidth: 1100, margin: "0 auto" }}>
-      <h1>Beatmatch Trainer</h1>
-
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-        <select value={level} onChange={(e) => setLevel(Number(e.target.value))} disabled={inRound}>
-          {[1, 2, 3, 4].map((n) => (
-            <option key={n} value={n}>
-              {LEVEL_LABELS[n]}
-            </option>
-          ))}
-        </select>
-        <label>
-          <input type="checkbox" checked={hideMeter} onChange={(e) => setHideMeter(e.target.checked)} /> Ears only
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={useMyTrack && track !== null}
-            onChange={(e) => setUseMyTrack(e.target.checked)}
-            disabled={track === null || inRound}
-          />{" "}
-          Deck B: {track ? track.name : "load a track below"}
-        </label>
-      </div>
-
-      <ControllerView
-        roundPhase={roundPhase}
-        showLive={showLive}
-        stats={stats}
-        pitchPct={pitchPct}
-        driftProgress={driftProgress}
-        driftBars={DRIFT_BARS}
-        splitCue={splitCue}
-        onPitch={changePitch}
-        onNudge={nudgeB}
-        onJog={jogNudge}
-        onLock={lock}
-        onStart={() => void startRound()}
-        onGiveUp={giveUp}
-        onToggleSplit={toggleSplitCue}
-      />
-
-      {roundPhase === "results" && result && (
-        <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
-          <div style={{ fontSize: 28, fontWeight: 700 }}>{result.score} / 100</div>
-          <div style={{ marginBottom: 8 }}>{result.locked ? "Locked!" : "Not quite locked"}</div>
-          <div>Time to lock: {result.timeToLockSec.toFixed(1)} s</div>
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true" />
           <div>
-            Phase at Lock: {Math.abs(result.phaseErrorMs).toFixed(0)} ms ({phaseLabel(result.phaseErrorMs)})
-          </div>
-          <div>Tempo error at Lock: {result.tempoErrorPct.toFixed(3)}%</div>
-          <div>
-            Drift over {DRIFT_BARS} bars: {Math.abs(result.driftMs).toFixed(0)} ms
-            {Math.abs(result.driftMs) >= 10 &&
-              (result.driftMs > 0 ? " (B pulled ahead: slightly too fast)" : " (B fell behind: slightly too slow)")}
+            <div className="brand-name">Beatmatch Trainer</div>
+            <div className="brand-sub">Learn to lock two beats by ear</div>
           </div>
         </div>
-      )}
+        <nav className="tabs">
+          <button className={page === "train" ? "tab action" : "tab"} onClick={() => goTo("train")}>
+            Train
+          </button>
+          <button className={page === "guide" ? "tab active" : "tab"} onClick={() => goTo("guide")}>
+            How to play
+          </button>
+        </nav>
+      </header>
 
-      {history.length > 0 && (
-        <>
-          <h2 style={{ fontSize: 16, marginTop: 24 }}>
-            This session ({history.length} rounds, average {average})
-          </h2>
-          <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 14 }}>
-            <thead>
-              <tr style={{ textAlign: "left" }}>
-                <th>Level</th>
-                <th>Score</th>
-                <th>Time</th>
-                <th>Phase</th>
-                <th>Drift</th>
-              </tr>
-            </thead>
-            <tbody>
-              {history.map((r) => (
-                <tr key={r.playedAt}>
-                  <td>{r.level}</td>
-                  <td>{r.score}</td>
-                  <td>{r.timeToLockSec.toFixed(1)} s</td>
-                  <td>{Math.abs(r.phaseErrorMs).toFixed(0)} ms</td>
-                  <td>{Math.abs(r.driftMs).toFixed(0)} ms</td>
+      {page === "guide" && <Instructions onStart={() => goTo("train")} />}
+
+      {/* Hidden instead of removed, so MIDI and your loaded track survive switching pages. */}
+      <main hidden={page !== "train"}>
+        <div className="toolbar">
+          <select value={level} onChange={(e) => setLevel(Number(e.target.value))} disabled={inRound}>
+            {[1, 2, 3, 4].map((n) => (
+              <option key={n} value={n}>
+                {LEVEL_LABELS[n]}
+              </option>
+            ))}
+          </select>
+          <label>
+            <input type="checkbox" checked={hideMeter} onChange={(e) => setHideMeter(e.target.checked)} /> Ears
+            only
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={useMyTrack && track !== null}
+              onChange={(e) => setUseMyTrack(e.target.checked)}
+              disabled={track === null || inRound}
+            />{" "}
+            Deck B: {track ? track.name : "load a track below"}
+          </label>
+        </div>
+
+        <ControllerView
+          roundPhase={roundPhase}
+          showLive={showLive}
+          stats={stats}
+          pitchPct={pitchPct}
+          driftProgress={driftProgress}
+          driftBars={DRIFT_BARS}
+          splitCue={splitCue}
+          onPitch={changePitch}
+          onNudge={nudgeB}
+          onJog={jogNudge}
+          onLock={lock}
+          onStart={() => void startRound()}
+          onGiveUp={giveUp}
+          onToggleSplit={toggleSplitCue}
+        />
+
+        {roundPhase === "results" && result && (
+          <section className="card result">
+            <div>
+              <div className="score">
+                {result.score}
+                <small> / 100</small>
+              </div>
+              <span className={result.locked ? "badge good" : "badge close"}>
+                {result.locked ? "Locked!" : "Not quite locked"}
+              </span>
+            </div>
+            <div className="result-details">
+              <div>Time to lock: {result.timeToLockSec.toFixed(1)} s</div>
+              <div>
+                Phase at Lock: {Math.abs(result.phaseErrorMs).toFixed(0)} ms ({phaseLabel(result.phaseErrorMs)})
+              </div>
+              <div>Tempo error at Lock: {result.tempoErrorPct.toFixed(3)}%</div>
+              <div>
+                Drift over {DRIFT_BARS} bars: {Math.abs(result.driftMs).toFixed(0)} ms
+                {Math.abs(result.driftMs) >= 10 &&
+                  (result.driftMs > 0
+                    ? " (B pulled ahead: slightly too fast)"
+                    : " (B fell behind: slightly too slow")}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {history.length > 0 && (
+          <section className="card">
+            <h2>
+              This session ・ {history.length} rounds ・ average {average}
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>Level</th>
+                  <th>Score</th>
+                  <th>Time</th>
+                  <th>Phase</th>
+                  <th>Drift</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
+              </thead>
+              <tbody>
+                {history.map((r) => (
+                  <tr key={r.playedAt}>
+                    <td>{r.level}</td>
+                    <td>{r.score}</td>
+                    <td>{r.timeToLockSec.toFixed(1)} s</td>
+                    <td>{Math.abs(r.phaseErrorMs).toFixed(0)} ms</td>
+                    <td>{Math.abs(r.driftMs).toFixed(0)} ms</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        )}
 
-      <MidiPanel handlers={midiHandlers} />
-      <TrackSetup getContext={getContext} disabled={inRound} onReady={setTrack} />
-
-      <Progress
-        results={allResults}
-        onClear={() => {
-          historyStore.clear();
-          setAllResults([]);
-        }}
-      />
+        <MidiPanel handlers={midiHandlers} />
+        <TrackSetup getContext={getContext} disabled={inRound} onReady={setTrack} />
+        <Progress
+          results={allResults}
+          onClear={() => {
+            historyStore.clear();
+            setAllResults([]);
+          }}
+        />
+      </main>
     </div>
   );
 }

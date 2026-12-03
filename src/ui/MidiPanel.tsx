@@ -23,8 +23,8 @@ const ACTIONS: { action: MidiAction; label: string; hint: string }[] = [
     { action: "nudgeForward", label: "Nudge forward (optional)", hint: "Press a button" },
 ];
 
-const sectionStyle: CSSProperties = { marginTop: 32, padding: 16, border: "1px solid #ccc", borderRadius: 8 };
-const hintStyle: CSSProperties = { fontSize: 13, color: "#555", margin: "4px 0" };
+const sectionStyle: CSSProperties = { marginTop: 24, padding: 20, background: "var(==card)", border: "1px solid var(--card-edge)", borderRadius: 14 };
+const hintStyle: CSSProperties = { fontSize: 13, color: "var(--muted)", margin: "4px 0" };
 
 export function MidiPanel({ handlers }: { handlers: MidiHandlers }) {
     const controllerRef = useRef<MidiController | null>(null);
@@ -101,12 +101,12 @@ export function MidiPanel({ handlers }: { handlers: MidiHandlers }) {
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14, marginTop: 8 }}>
                         <tbody>
                             {ACTIONS.map(({ action, label, hint }) => (
-                                <tr key={action} style={{ borderTop: "1px solid #eee" }}>
+                                <tr key={action} style={{ borderTop: "1px solid var(--card-edge)" }}>
                                     <td style={{ padding: "6px 0" }}>
                                         <div>{label}</div>
                                         {learning === action && <div style={hintStyle}>{hint}...</div>}
                                     </td>
-                                    <td style={{ color: "#555" }}>{describeBinding(settings.bindings[action])}</td>
+                                    <td style={{ color: "var(--muted)" }}>{describeBinding(settings.bindings[action])}</td>
                                     <td style={{ textAlign: "right" }}>
                                         <button onClick={() => learn(action)}>{learning === action ? "Cancel" : "Learn"}</button>
                                     </td>
