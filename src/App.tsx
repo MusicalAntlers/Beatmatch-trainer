@@ -1,22 +1,28 @@
 // src/App.tsx
 //
-// Week 4: training rounds with difficulty levels, Lock, a hands-off drift test, and scoring.
+// Beatmatch Trainer: training rounds on an on-screen controller, with MIDI, real tracks, and progress.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderLoop } from "./engine/loops";
 import { Deck } from "./engine/Deck";
 import { beatOffset, phaseErrorMs, tempoErrorPct } from "./engine/phase";
 import { generateExercise, type Exercise } from "./engine/exercises";
 import { scoreRound, type RoundResult } from "./engine/scoring";
 import { HistoryStore } from "./engine/HistoryStore";
+import { loopRegion, type LoadedTrack } from "./engine/track";
+import type { MidiHandlers } from "./engine/midi";
 import { Progress } from "./ui/Progress";
 import { TrackSetup } from "./ui/TrackSetup";
-import { loopRegion, type LoadedTrack } from "./engine/track";
+import { MidiPanel } from "./ui/MidiPanel";
+import { ControllerView, type RoundPhase, type Stats } from "./ui/ControllerView";
 
 
 const PITCH_STEP = 0.02;
 const PITCH_RANGE = 8;
 const DRIFT_BARS = 16;    // hands-off test length; lower to 8 for quicker rounds
+const JOG_RELEASE_MS = 80;  // stop nudging this long after the jog stops turning
+const DEG_PER_SEC = 200;    // platter spin: 33⅓ RPM is about 200° per second
+
 const historyStore = new HistoryStore();
 
 const LEVEL_LABELS: Record<number, string> = {
@@ -25,14 +31,6 @@ const LEVEL_LABELS: Record<number, string> = {
   3: "Level 3 · 3-6% apart · meter after Lock",
   4: "Level 4 · 4-7.5% apart · ears only",
 };
-
-type RoundPhase = "idle" | "playing" | "drift" | "results";
-interface Stats {
-  bpmA: number;
-  bpmB: number;
-  tempoErr: number;
-  phaseMs: number;
-}
 
 /** Timing info for the current round, kept in a ref because the animation loop reads it. */
 interface RoundTiming {
@@ -52,29 +50,6 @@ const clampPitch = (pct: number) =>
 const phaseLabel = (ms: number) =>
   Math.abs(ms) < 20 ? "locked" : ms > 0 ? "B early" : "B late";
 
-/** A small horizontal meter: dot in the center = beats aligned. */
-function PhaseMeter({ phaseMs, bpm }: { phaseMs: number; bpm: number }) {
-  const halfBeatMs = 30000 / bpm;
-  const dotPct = Math.min(100, Math.max(0, 50 + (phaseMs / halfBeatMs) * 50));
-  return (
-    <div style={{ position: "relative", height: 14, background: "#ddd", borderRadius: 7, marginTop: 8 }}>
-      <div style={{ position: "absolute", left: "50%", top: 0, bottom: 0, width: 2, background: "#888" }} />
-      <div
-        style={{
-          position: "absolute",
-          left: `${dotPct}%`,
-          top: 1,
-          width: 12,
-          height: 12,
-          marginLeft: -6,
-          borderRadius: 6,
-          background: "#2563eb",
-        }}
-      />
-    </div>
-  );
-}
-
 export default function App() {
   const ctxRef = useRef<AudioContext | null>(null);
   const decksRef = useRef<{ a: Deck; b: Deck } | null>(null);
@@ -83,28 +58,24 @@ export default function App() {
   const splitRef = useRef(false);
   const timingRef = useRef<RoundTiming | null>(null);
   const exerciseRef = useRef<Exercise | null>(null);
+  const jogTimerRef = useRef<number | undefined>(undefined);
+  // The latest lock/start function, so MIDI buttons always call the current version.
+  const actionsRef = useRef<{ lock: () => void; start: () => void }>({ lock: () => { }, start: () => { } });
 
   const [roundPhase, setRoundPhaseState] = useState<RoundPhase>("idle");
   const [level, setLevel] = useState(1);
   const [exercise, setExercise] = useState<Exercise | null>(null);
   const [pitchPct, setPitchPct] = useState(0);
   const [splitCue, setSplitCue] = useState(false);
+  const [hideMeter, setHideMeter] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
   const [driftProgress, setDriftProgress] = useState(0);
   const [result, setResult] = useState<RoundResult | null>(null);
   const [history, setHistory] = useState<RoundResult[]>([]);
   // Load saved results once, when the app first opens.
   const [allResults, setAllResults] = useState<RoundResult[]>(() => historyStore.load());
-  const [hideMeter, setHideMeter] = useState(false);
   const [track, setTrack] = useState<LoadedTrack | null>(null);
   const [useMyTrack, setUseMyTrack] = useState(false);
-
-  // One shared way to get a running AudioContext (also used by TrackSetup).
-  const getContext = useCallback(async () => {
-    const ctx = (ctxRef.current ??= new AudioContext());
-    await ctx.resume();
-    return ctx;
-  }, []);
 
   // Keep the ref and the state in step: the ref is for event handlers and the
   // animation loop, the state iis for redrawing the screen.
@@ -120,6 +91,26 @@ export default function App() {
     pitchRef.current = next;
     setPitchPct(next);
     decksRef.current?.b.setRate(1 + next / 100);
+  }, []);
+
+  const getContext = useCallback(async () => {
+    const ctx = (ctxRef.current ??= new AudioContext());
+    await ctx.resume();
+    return ctx;
+  }, []);
+
+  /** Hold-style nudge: -1 or 1 while pressed, 0 on release. */
+  const nudgeB = useCallback((direction: number) => {
+    if (direction !== 0 && phaseRef.current !== "playing") return;
+    decksRef.current?.b.nudge(direction);
+  }, []);
+
+  /** Jog-style nudge: a short burst that ends soon after the job stops moving. */
+  const jogNudge = useCallback((direction: number) => {
+    if (phaseRef.current !== "playing") return;
+    decksRef.current?.b.nudge(direction);
+    window.clearTimeout(jogTimerRef.current);
+    jogTimerRef.current = window.setTimeout(() => decksRef.current?.b.nudge(0), JOG_RELEASE_MS);
   }, []);
 
   const startRound = async () => {
@@ -181,7 +172,8 @@ export default function App() {
     const timing = timingRef.current;
     if (!ctx || !decks || !timing || phaseRef.current !== "playing") return;
 
-    decks.b.nudge(0); // release any nudge in progress
+    window.clearTimeout(jogTimerRef.current);
+    decks.b.nudge(0);
     const t = ctx.currentTime;
 
     timing.lockTime = t;
@@ -207,13 +199,32 @@ export default function App() {
     decksRef.current?.b.setPan(next ? 1 : 0);
   };
 
-  const nudgeProps = (direction: number) => ({
-    onPointerDown: () => {
-      if (phaseRef.current === "playing") decksRef.current?.b.nudge(direction);
-    },
-    onPointerUp: () => decksRef.current?.b.nudge(0),
-    onPointerLeave: () => decksRef.current?.b.nudge(0),
+  // After every render, point MIDI buttons at the newest lock/start functions.
+  useEffect(() => {
+    actionsRef.current = {
+      lock,
+      start: () => {
+        if (phaseRef.current === "idle" || phaseRef.current === "results") void startRound();
+      },
+    };
   });
+
+  // What MIDI messages do. useMemo keeps this object the same between renders.
+  const midiHandlers = useMemo<MidiHandlers>(
+    () => ({
+      onPitch: (value01) => {
+        if (phaseRef.current === "playing") changePitch(value01 * 2 * PITCH_RANGE - PITCH_RANGE);
+      },
+      onJog: (ticks) => jogNudge(Math.sign(ticks)),
+      onButton: (action, pressed) => {
+        if (action === "nudgeBack") nudgeB(pressed ? -1 : 0);
+        else if (action === "nudgeForward") actionsRef.current.lock();
+        else if (pressed && action === "lock") actionsRef.current.lock();
+        else if (pressed && action === "start") actionsRef.current.start();
+      },
+    }),
+    [changePitch, jogNudge, nudgeB],
+  );
 
   // Keyboard: 
   // ↑ / ↓        pitch up / down 0.02% (hold Shift for 0.2%)
@@ -221,6 +232,7 @@ export default function App() {
   // . (period)   hold to budge B forward (faster) 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (phaseRef.current !== "playing") return;
       // If the slide has focus, it already handles arrow keys itself.
       const onSlider = e.target instanceof HTMLInputElement;
 
@@ -229,14 +241,14 @@ export default function App() {
         const step = (e.shiftKey ? 10 : 1) * PITCH_STEP;
         changePitch(pitchRef.current + (e.key === "ArrowUp" ? step : -step));
       } else if (e.key === "," && !e.repeat) {
-        decksRef.current?.b.nudge(-1);
+        nudgeB(-1);
       } else if (e.key === "." && !e.repeat) {
-        decksRef.current?.b.nudge(1);
+        nudgeB(1);
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "," || e.key === ".") decksRef.current?.b.nudge(0);
+      if (e.key === "," || e.key === ".") nudgeB(0);
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -245,7 +257,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [changePitch]);
+  }, [changePitch, nudgeB]);
 
   // Animation loop: live readings while playing, and the drift test after Lock.
   useEffect(() => {
@@ -268,6 +280,8 @@ export default function App() {
           bpmB: decks.b.effectiveBpm,
           tempoErr: tempoErrorPct(decks.a, decks.b),
           phaseMs: phaseErrorMs(decks.a, decks.b, t),
+          angleA: (decks.a.clock.positionAt(t) * DEG_PER_SEC) % 360,
+          angleB: (decks.b.clock.positionAt(t) * DEG_PER_SEC) % 360,
         });
 
         if (phaseRef.current === "drift" && !timing.done) {
@@ -276,7 +290,6 @@ export default function App() {
 
           if (t >= timing.driftEnd) {
             timing.done = true;
-
             // How far the beats slid apart between Lock and the end of the test.
             const driftBeats = beatOffset(decks.a, decks.b, timing.driftEnd) - timing.lockOffsetBeats;
 
@@ -305,7 +318,6 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [roundPhase, setRoundPhase]);
 
-  const playing = roundPhase === "playing";
   const inRound = roundPhase === "playing" || roundPhase === "drift";
 
   // Whether this level lets you see live readings right now.
@@ -319,10 +331,10 @@ export default function App() {
     history.length > 0 ? Math.round(history.reduce((sum, r) => sum + r.score, 0) / history.length) : null;
 
   return (
-    <div style={{ padding: 24, fontFamily: "system-ui, sans-serif", maxWidth: 520 }}>
+    <div style={{ padding: 24, fontFamily: "system-ui, sans-serif", maxWidth: 1100, margin: "0 auto" }}>
       <h1>Beatmatch Trainer</h1>
 
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
         <select value={level} onChange={(e) => setLevel(Number(e.target.value))} disabled={inRound}>
           {[1, 2, 3, 4].map((n) => (
             <option key={n} value={n}>
@@ -330,14 +342,8 @@ export default function App() {
             </option>
           ))}
         </select>
-        <button onClick={toggleSplitCue}>Split cue: {splitCue ? "on" : "off"}</button>
         <label>
-          <input
-            type="checkbox"
-            checked={hideMeter}
-            onChange={(e) => setHideMeter(e.target.checked)}
-          />{" "}
-          Ears only (hide meter)
+          <input type="checkbox" checked={hideMeter} onChange={(e) => setHideMeter(e.target.checked)} /> Ears only
         </label>
         <label>
           <input
@@ -349,79 +355,23 @@ export default function App() {
           Deck B: {track ? track.name : "load a track below"}
         </label>
       </div>
-      <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
-        {roundPhase === "idle" && <button onClick={startRound}>Start round</button>}
-        {roundPhase === "results" && <button onClick={startRound}>Next round</button>}
-        {playing && (
-          <>
-            <button onClick={lock} style={{ fontWeight: 600 }}>
-              Lock
-            </button>
-            <button onClick={giveUp}>Give up</button>
-          </>
-        )}
-      </div>
 
-      {roundPhase === "drift" && (
-        <div style={{ margin: 16 }}>
-          <div>Hands off: listening for drift over {DRIFT_BARS} bars...</div>
-          <div style={{ height: 8, background: "#ddd", borderRadius: 4, marginTop: 6 }}>
-            <div
-              style={{
-                width: `${driftProgress * 100}%`,
-                height: "100%",
-                background: "#2563eb",
-                borderRadius: 4,
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B pitch</h2>
-      <input
-        type="range"
-        min={-PITCH_RANGE}
-        max={PITCH_RANGE}
-        step={PITCH_STEP}
-        value={pitchPct}
-        onChange={(e) => changePitch(Number(e.target.value))}
-        disabled={!playing}
-        style={{ width: "100%" }}
+      <ControllerView
+        roundPhase={roundPhase}
+        showLive={showLive}
+        stats={stats}
+        pitchPct={pitchPct}
+        driftProgress={driftProgress}
+        driftBars={DRIFT_BARS}
+        splitCue={splitCue}
+        onPitch={changePitch}
+        onNudge={nudgeB}
+        onJog={jogNudge}
+        onLock={lock}
+        onStart={() => void startRound()}
+        onGiveUp={giveUp}
+        onToggleSplit={toggleSplitCue}
       />
-      <div>
-        {pitchPct >= 0 ? "+" : ""}
-        {pitchPct.toFixed(2)}%
-      </div>
-
-      <h2 style={{ fontSize: 16, marginTop: 24 }}>Deck B nudge (hold)</h2>
-      <div style={{ display: "flex", gap: 8 }}>
-        <button {...nudgeProps(-1)} disabled={!playing}>
-          ◀︎ Slow down ( , )
-        </button>
-        <button {...nudgeProps(1)} disabled={!playing}>
-          Speed up ( . ) ▶︎
-        </button>
-      </div>
-
-      {inRound && (
-        <div style={{ marginTop: 24, fontFamily: "ui-monospace, monospace", lineHeight: 1.7 }}>
-          {showLive && stats ? (
-            <>
-              <div>Deck A: {stats.bpmA.toFixed(2)} BPM</div>
-              <div>Deck B: {stats.bpmB.toFixed(2)} BPM</div>
-              <div>
-                Phase: {stats.phaseMs.toFixed(0)} ms ({phaseLabel(stats.phaseMs)})
-              </div>
-              <PhaseMeter phaseMs={stats.phaseMs} bpm={stats.bpmA} />
-            </>
-          ) : (
-            <div style={{ fontFamily: "system-ui, sans-serif" }}>
-              Ears only. Press Lock when it sounds locked.
-            </div>
-          )}
-        </div>
-      )}
 
       {roundPhase === "results" && result && (
         <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
@@ -470,6 +420,7 @@ export default function App() {
         </>
       )}
 
+      <MidiPanel handlers={midiHandlers} />
       <TrackSetup getContext={getContext} disabled={inRound} onReady={setTrack} />
 
       <Progress

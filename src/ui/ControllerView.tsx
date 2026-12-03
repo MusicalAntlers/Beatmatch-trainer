@@ -44,8 +44,10 @@ const C = {
 };
 
 const bodyStyle: CSSProperties = {
-    display: "flex",
-    flexWrap: "wrap",
+    display: "grid",
+    // Deck A | mixer | Deck B. The decks share the leftover space equally,
+    // and the mixer stays between 170 and 210 px wide.
+    gridTemplateColumns: "minmax(0, 1fr) minmax(170px, 210px) minmax(0, 1fr)",
     gap: 12,
     background: C.body,
     color: C.text,
@@ -55,7 +57,7 @@ const bodyStyle: CSSProperties = {
     boxShadow: "0 6px 20px rgba(0,0,0,0.25)",
 };
 const deckStyle: CSSProperties = {
-    flex: "1 1 260px",
+    minWidth: 0,    // lets the deck shrink instead of push the grid wider
     background: C.panel,
     borderRadius: 12,
     padding: 12,
@@ -63,7 +65,7 @@ const deckStyle: CSSProperties = {
     flexDirection: "column",
     gap: 12,
 };
-const mixerStyle: CSSProperties = { ...deckStyle, flex: "0 1 220px", justifyContent: "space-between" };
+const mixerStyle: CSSProperties = { ...deckStyle, justifyContent: "space-between" };
 const rowStyle: CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", gap: 12 };
 const screenStyle: CSSProperties = {
     background: "#0b0d10",
@@ -128,7 +130,7 @@ function JogWheel({
             width="100%"
             role="img"
             aria-label={`Deck ${label} jog wheel`}
-            style={{ maxWidth: 210, touchAction: "none", cursor: onDrag ? "grab" : "default" }}
+            style={{ flex: "1 1 auto", minWidth: 0, maxWidth: 210, touchAction: "none", cursor: onDrag ? "grab" : "default" }}
             onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
             onPointerMove={handleMove}
         >
@@ -152,7 +154,7 @@ function JogWheel({
                 <line x1="100" y1="32" x2="100" y2="58" stroke={C.warm} strokeWidth="5" strokeLinecap="round" />
             </g>
             <circle cx="100" cy="100" r="22" fill={C.panel} stroke={C.edge} />
-            <text x="100" y="105" textAnchor="middle" fontSize="13" fontWeight="600" full={C.dim}>
+            <text x="100" y="105" textAnchor="middle" fontSize="13" fontWeight="600" fill={C.dim}>
                 {label}
             </text>
         </svg>
